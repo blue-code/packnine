@@ -96,3 +96,53 @@ def test_clsid_matches_rust_source():
 
     compact = build_msix.SHELL_EXTENSION_CLSID.replace("-", "").lower()
     assert compact in source.replace("_", "").lower()
+
+
+def test_every_taskbar_size_has_plated_unplated_and_lightunplated_assets():
+    """크기마다 세 변형이 다 있어야 셸이 판(plate) 없이 그린다.
+
+    altform-unplated는 어두운 작업 표시줄, altform-lightunplated는 밝은 작업 표시줄용이다.
+    한 변형이라도 빠지면 그 조합에서 셸이 plated 아이콘을 BackgroundColor 판 위에 얹는다.
+    """
+    names = {name for name, _ in build_msix._ASSET_SIZES}
+
+    for size in build_msix._UNPLATED_SIZES:
+        assert f"Square44x44Logo.targetsize-{size}.png" in names
+        assert f"Square44x44Logo.targetsize-{size}_altform-unplated.png" in names
+        assert f"Square44x44Logo.targetsize-{size}_altform-lightunplated.png" in names
+
+
+def test_taskbar_sizes_cover_the_sizes_the_shell_asks_for():
+    # 작업 표시줄·시작 메뉴·Alt+Tab·설정 앱이 실제로 고르는 대표 크기.
+    for size in (16, 24, 32, 48, 256):
+        assert size in build_msix._UNPLATED_SIZES
+
+
+def test_priconfig_is_valid_xml_indexing_by_file_name_qualifiers():
+    """한정자 파일은 resources.pri 색인으로만 찾힌다(PRI가 없던 0.13.1이 판을 그린 원인)."""
+    root = ET.fromstring(build_msix.PRI_CONFIG)
+    indexer = root.find("index/indexer-config")
+
+    assert indexer is not None
+    assert indexer.get("type") == "folder"
+    assert indexer.get("filenameAsQualifier") == "true"
+    # 매니페스트가 ko-KR만 선언하므로 기본 언어도 맞춘다.
+    language = root.find("index/default/qualifier[@name='Language']")
+    assert language is not None and language.get("value") == "ko-KR"
+
+
+def test_makepri_command_reads_manifest_and_writes_resources_pri_into_layout(tmp_path):
+    layout = tmp_path / "layout"
+    source = tmp_path / "pri-src"
+    config = tmp_path / "priconfig.xml"
+
+    command = build_msix.makepri_command(
+        build_msix.pathlib.Path("makepri.exe"), source, config, layout
+    )
+
+    assert command[:2] == ["makepri.exe", "new"]
+    assert command[command.index("/pr") + 1] == str(source)
+    assert command[command.index("/cf") + 1] == str(config)
+    assert command[command.index("/mn") + 1] == str(layout / "AppxManifest.xml")
+    assert command[command.index("/of") + 1] == str(layout / "resources.pri")
+    assert "/o" in command

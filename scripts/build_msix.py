@@ -46,13 +46,16 @@ _OUTPUT_MSIX = _DIST_DIR / "PackNine.msix"
 _SOURCE_ICON = _PROJECT_ROOT / "packnine" / "presentation" / "gui" / "assets" / "icon_256.png"
 _SHELLEXT_DLL_PATH = _PROJECT_ROOT / "shellext" / "target" / "release" / SHELL_EXTENSION_DLL
 
-# 작업 표시줄·시작 메뉴가 고를 수 있는 unplated 크기들.
+# 작업 표시줄·시작 메뉴가 고를 수 있는 targetsize 크기들.
 #
 # unplated 자산이 없으면 Windows는 Square44x44Logo를 가져다 "판(plate)" 위에 얹는데,
-# 그 판 색이 로고의 둥근 모서리 바깥으로 비쳐 네 귀퉁이에 색이 찍힌 것처럼 보인다
-# (실제로 빨간 판이 깔려 모서리가 빨갛게 보이는 증상이 있었다). 쓰일 만한 크기를
-# 모두 넣어 두면 Windows가 판을 쓰지 않고 로고를 그대로 그린다.
+# 그 판 색이 로고의 둥근 모서리 바깥으로 비쳐 네 귀퉁이에 색이 찍힌 것처럼 보인다.
+# 0.13.1까지는 unplated 파일을 넣어 두고도 판이 보였다 - 셸은 targetsize·altform 한정자
+# 파일을 resources.pri 색인으로만 찾는데 패키지에 PRI가 없어 전부 무시됐기 때문이다.
+# 그래서 크기마다 plated·unplated(어두운 작업 표시줄)·lightunplated(밝은 작업 표시줄)
+# 세 변형을 넣고, 빌드 때 resources.pri를 만들어 함께 담는다(make_resources_pri).
 _UNPLATED_SIZES = (16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 256)
+_TARGETSIZE_VARIANTS = ("", "_altform-unplated", "_altform-lightunplated")
 
 # 스토어가 요구하는 최소 타일 자산. 값은 (파일명, 한 변 픽셀).
 _ASSET_SIZES = (
@@ -61,9 +64,38 @@ _ASSET_SIZES = (
     ("StoreLogo.png", 50),
     ("Wide310x150Logo.png", 0),  # 0은 가로형(310x150)을 뜻한다 - 아래에서 따로 처리한다.
 ) + tuple(
-    (f"Square44x44Logo.targetsize-{size}_altform-unplated.png", size)
+    (f"Square44x44Logo.targetsize-{size}{variant}.png", size)
     for size in _UNPLATED_SIZES
+    for variant in _TARGETSIZE_VARIANTS
 )
+
+# resources.pri 생성 설정(makepri new /cf). WikiLoom 1.0.1에서 같은 문제를 고친 설정을 따른다.
+# - 매니페스트가 ko-KR만 선언하므로 기본 언어를 ko-KR로 둔다.
+# - Assets 폴더만 복사한 별도 루트를 색인한다. 레이아웃 전체(PyInstaller의 _internal 등
+#   수천 개 파일)를 색인하면 PRI만 커지고, 리소스 이름도 Files/Assets/...로 매니페스트
+#   경로와 맞아야 셸이 한정자 후보를 고른다.
+# - 번들을 만들지 않으므로 autoResourcePackage는 넣지 않는다.
+PRI_CONFIG = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<resources targetOsVersion="10.0.0" majorVersion="1">
+  <index root="\" startIndexAt="\">
+    <default>
+      <qualifier name="Language" value="ko-KR"/>
+      <qualifier name="Contrast" value="standard"/>
+      <qualifier name="Scale" value="100"/>
+      <qualifier name="HomeRegion" value="001"/>
+      <qualifier name="TargetSize" value="256"/>
+      <qualifier name="LayoutDirection" value="LTR"/>
+      <qualifier name="Theme" value="dark"/>
+      <qualifier name="AlternateForm" value=""/>
+      <qualifier name="DXFeatureLevel" value="DX9"/>
+      <qualifier name="Configuration" value=""/>
+      <qualifier name="DeviceFamily" value="Universal"/>
+      <qualifier name="Custom" value=""/>
+    </default>
+    <indexer-config type="folder" foldernameAsQualifier="true" filenameAsQualifier="true" qualifierDelimiter="."/>
+  </index>
+</resources>
+"""
 
 
 def read_version() -> str:
@@ -215,6 +247,56 @@ def _find_makeappx() -> pathlib.Path:
     return candidates[0]
 
 
+def _find_makepri() -> pathlib.Path:
+    # makeappx와 같은 SDK 폴더에 있다. 버전이 섞이지 않게 makeappx 옆의 것을 쓴다.
+    makepri = _find_makeappx().parent / "makepri.exe"
+    if not makepri.exists():
+        raise RuntimeError(f"makepri.exe를 찾지 못했습니다: {makepri}")
+    return makepri
+
+
+def makepri_command(
+    makepri: pathlib.Path,
+    source_dir: pathlib.Path,
+    config_path: pathlib.Path,
+    layout_dir: pathlib.Path,
+) -> list[str]:
+    """resources.pri를 만드는 makepri 명령줄(실행과 분리해 테스트로 계약을 고정한다)."""
+    return [
+        str(makepri), "new",
+        "/pr", str(source_dir),
+        "/cf", str(config_path),
+        "/mn", str(layout_dir / "AppxManifest.xml"),
+        "/of", str(layout_dir / "resources.pri"),
+        "/o",
+    ]
+
+
+def make_resources_pri(layout_dir: pathlib.Path) -> None:
+    """레이아웃의 Assets만 색인해 layout_dir/resources.pri를 만든다.
+
+    PRI의 리소스 이름은 매니페스트의 Identity Name에 묶이므로, 매니페스트를 레이아웃에
+    쓴 뒤에 호출해야 한다. Identity를 바꿔 따로 설치해 볼 때도 이 함수를 다시 부른다.
+    """
+    work_dir = layout_dir.parent / f"{layout_dir.name}-pri"
+    shutil.rmtree(work_dir, ignore_errors=True)
+    source_dir = work_dir / "src"
+    shutil.copytree(layout_dir / "Assets", source_dir / "Assets")
+    config_path = work_dir / "priconfig.xml"
+    config_path.write_text(PRI_CONFIG, encoding="utf-8")
+
+    result = subprocess.run(  # noqa: S603
+        makepri_command(_find_makepri(), source_dir, config_path, layout_dir),
+        capture_output=True,
+        text=True,
+    )
+    pri_path = layout_dir / "resources.pri"
+    if result.returncode != 0 or not pri_path.exists():
+        # PRI 없이 패키징하면 판 문제가 그대로 재발하므로 조용히 넘어가지 않는다.
+        raise RuntimeError(f"resources.pri 생성 실패\n{result.stdout}\n{result.stderr}")
+    shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def main() -> int:
     # 폴더(onedir) 빌드를 쓴다. 단일 파일은 실행마다 54MB를 임시 폴더에 풀어내 기동에만
     # 2초 넘게 걸리는데, 우클릭 "알아서 풀기"처럼 짧은 작업에서는 그 시간이 체감 속도를
@@ -248,6 +330,7 @@ def main() -> int:
     (_LAYOUT_DIR / "AppxManifest.xml").write_text(
         build_manifest(version, _ARCHIVE_EXTENSIONS), encoding="utf-8"
     )
+    make_resources_pri(_LAYOUT_DIR)
 
     _OUTPUT_MSIX.unlink(missing_ok=True)
     result = subprocess.run(  # noqa: S603
