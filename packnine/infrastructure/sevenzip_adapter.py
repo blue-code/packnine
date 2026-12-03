@@ -10,8 +10,16 @@ import contextlib
 import lzma
 import pathlib
 
+import bcj
 import py7zr
+import py7zr.compressor
 import py7zr.exceptions
+from py7zr.properties import (
+    FILTER_COPY,
+    FILTER_CRYPTO_AES256_SHA256,
+    FILTER_LZMA2,
+    FILTER_X86,
+)
 
 from packnine.domain.entities import ArchiveEntry, ArchiveManifest
 from packnine.domain.exceptions import CorruptedArchiveError, InvalidPasswordError
@@ -20,6 +28,86 @@ from packnine.domain.security_policy import ArchiveSecurityPolicy
 from packnine.domain.file_filter import ExcludeFilter
 from packnine.domain.value_objects import CompressionLevel, VolumeSize
 from packnine.infrastructure import source_walk, volume_io
+from packnine.infrastructure.parallel_lzma2 import ParallelLzma2Compressor
+
+_MIB = 1024 * 1024
+
+# 압축 레벨 -> LZMA2 설정. 근거 수치는 conductor/tracks/track_20261203_sevenzip_parallel/analysis.md.
+#
+# 0.13까지는 레벨과 무관하게 py7zr 기본값(xz 프리셋 7: 사전 16MB, BT4)을 한 스레드로 돌렸다.
+# 병렬로 바꾸면서 입력을 블록으로 자르므로 블록 경계에서 사전이 끊긴다. 게임 에셋은 수 MB~
+# 수십 MB 떨어진 곳의 반복이 많아 사전 크기가 압축률을 거의 다 결정한다(64MB 표본에서
+# 사전 8MB 0.761, 16MB 0.678, 32MB 0.640). 반대로 매치 파인더·nice_len은 속도에도
+# 압축률에도 거의 영향이 없었다. 그래서 "보통"은 사전을 32MB로 키우고 블록을 64MB로 잡아
+# 블록 손실을 사전으로 메운다. 매치 파인더는 메모리가 2/3인 HC4를 쓴다(압축률 차이 0.5%).
+_LZMA2_FILTER: dict[CompressionLevel, dict] = {
+    # 빠르게: xz 프리셋 1(HC4, 사전 1MB). 블록이 2MB라 작은 폴더도 코어를 다 쓴다.
+    CompressionLevel.FASTEST: {"id": FILTER_LZMA2, "preset": 1},
+    CompressionLevel.NORMAL: {
+        "id": FILTER_LZMA2,
+        "preset": 7,
+        "dict_size": 32 * _MIB,
+        "mf": lzma.MF_HC4,
+        "nice_len": 32,
+    },
+    # 최대: 사전 64MB, BT4. 스레드당 메모리가 1GB 가까이라 메모리가 허락하는 만큼만 띄운다.
+    CompressionLevel.MAXIMUM: {
+        "id": FILTER_LZMA2,
+        "preset": 9,
+        "dict_size": 64 * _MIB,
+    },
+}
+
+
+def build_filters(compression_level: CompressionLevel, password: str | None) -> list[dict]:
+    """레벨과 암호 여부로 7z 폴더의 코더 체인을 정한다.
+
+    STORE는 COPY 코더(진짜 무압축 저장)다. 나머지는 BCJ(x86) + LZMA2로, 0.13까지의
+    py7zr 기본 체인과 같은 구성이다. BCJ는 exe/dll 안의 상대 주소를 절대 주소로 바꿔
+    LZMA2가 더 잘 줄이게 하는 전처리로, 게임 폴더의 dll에서 실측 18% 더 줄었다.
+    """
+    if compression_level == CompressionLevel.STORE:
+        filters: list[dict] = [{"id": FILTER_COPY}]
+    else:
+        lzma2 = _LZMA2_FILTER.get(compression_level, _LZMA2_FILTER[CompressionLevel.NORMAL])
+        filters = [{"id": FILTER_X86}, dict(lzma2)]
+    if password:
+        filters.append({"id": FILTER_CRYPTO_AES256_SHA256})
+    return filters
+
+
+class _BcjThenParallelLzma2:
+    """py7zr 압축 체인의 "BCJ + LZMA2" 단계를 대신하는 객체.
+
+    BCJ는 스트림 위치에 따라 주소를 바꾸는 필터라 블록마다 따로 돌리면 경계에서 결과가
+    어긋난다. 그래서 BCJ는 스트림 전체에 한 줄로(메인 스레드, 수백 MB/s라 병목 아님)
+    돌리고, 그 출력만 블록으로 잘라 병렬 LZMA2에 넘긴다. 해제 쪽에서 보면 7z 헤더에 적힌
+    [BCJ, LZMA2] 체인 그대로라 어떤 해제기든 똑같이 푼다.
+    """
+
+    def __init__(self, use_bcj: bool, lzma2: ParallelLzma2Compressor) -> None:
+        self._bcj = bcj.BCJEncoder() if use_bcj else None
+        self._lzma2 = lzma2
+
+    @property
+    def workers(self) -> int:
+        return self._lzma2.workers
+
+    def compress(self, data: bytes) -> bytes:
+        if self._bcj is not None:
+            data = self._bcj.encode(data)
+        return self._lzma2.compress(data)
+
+    def flush(self) -> bytes:
+        out = b""
+        if self._bcj is not None:
+            tail = self._bcj.flush()
+            if tail:
+                out = self._lzma2.compress(tail)
+        return out + self._lzma2.flush()
+
+    def close(self) -> None:
+        self._lzma2.close()
 
 
 @contextlib.contextmanager
@@ -147,7 +235,11 @@ class SevenZipArchiveWriter:
         compression_level: CompressionLevel = CompressionLevel.NORMAL,
         volume_size: VolumeSize | None = None,
         exclude_filter: ExcludeFilter | None = None,
+        threads: int | None = None,
     ) -> None:
+        """threads: LZMA2 병렬 스레드 수. None이면 논리 코어 수."""
+        if threads is not None and threads < 1:
+            raise ValueError(f"스레드 수는 1 이상이어야 합니다: {threads}")
         self._exclude_filter = exclude_filter or ExcludeFilter()
         self._path = pathlib.Path(path)
         self._password = password
@@ -158,15 +250,53 @@ class SevenZipArchiveWriter:
             volume_io.open_volume_target(self._path, volume_size) if volume_size is not None else None
         )
         target = self._volume_target if self._volume_target is not None else self._path
-        # 압축 레벨 세밀 조정은 py7zr filters로 가능하나, 요구사항에 필터 커스터마이징이
-        # 명시되지 않아 최소 구현에서는 기본 LZMA2 필터를 그대로 사용한다.
         self._compression_level = compression_level
+        self._filters = build_filters(compression_level, password)
+        self._threads = threads
+        self._parallel: _BcjThenParallelLzma2 | None = None
         self._archive = py7zr.SevenZipFile(
             target,
             mode="w",
+            filters=self._filters,
             password=password,
             header_encryption=bool(password),
         )
+
+    @property
+    def threads(self) -> int | None:
+        """실제로 쓰는 LZMA2 스레드 수(병렬 압축기를 붙이기 전이거나 STORE면 None)."""
+        return self._parallel.workers if self._parallel is not None else None
+
+    def _install_parallel_lzma2(self) -> None:
+        """py7zr이 만든 폴더 압축기의 LZMA2 단계를 병렬 압축기로 바꿔 끼운다.
+
+        py7zr에는 압축기를 주입하는 공개 API가 없어 Folder.compressor.chain을 직접 만진다.
+        py7zr 버전이 바뀌어 구조가 다르면 조용히 원래(한 스레드) 경로로 남긴다 - 느려질 뿐
+        결과물은 올바르다. 회귀는 테스트(test_uses_parallel_lzma2)가 잡는다.
+
+        header.initialize()는 py7zr이 첫 write에서 부르는 것과 같은 호출이고 두 번째부터는
+        같은 폴더를 돌려주므로, 파일을 쓰기 직전에 불러 두면 동작이 바뀌지 않는다.
+        """
+        if self._parallel is not None:
+            return
+        lzma2 = [f for f in self._filters if f["id"] == FILTER_LZMA2]
+        if not lzma2:
+            return  # STORE(COPY)
+        folder = self._archive.header.initialize()
+        compressor = getattr(folder, "compressor", None)
+        chain = getattr(compressor, "chain", None)
+        if not chain or not isinstance(chain[0], py7zr.compressor.LZMA1Compressor):
+            return
+        parallel = ParallelLzma2Compressor(
+            lzma2,
+            workers=self._threads,
+            # MAXIMUM은 사용자가 끝까지 줄여 달라고 한 것이라 표본 판정으로 건너뛰지 않는다
+            # (ZIP 어댑터의 "이미 압축된 형식" 처리와 같은 원칙).
+            detect_incompressible=self._compression_level != CompressionLevel.MAXIMUM,
+        )
+        use_bcj = any(f["id"] == FILTER_X86 for f in self._filters)
+        self._parallel = _BcjThenParallelLzma2(use_bcj, parallel)
+        chain[0] = self._parallel
 
     def add_files(
         self,
@@ -176,6 +306,8 @@ class SevenZipArchiveWriter:
         if not self._exclude_filter.is_empty:
             # 제외 패턴이 있으면 writeall의 재귀에 맡길 수 없으므로 파일 단위로 담는다.
             file_list = source_walk.collect_files(paths, self._exclude_filter)
+            if file_list:
+                self._install_parallel_lzma2()
             total = len(file_list)
             for done, (file_path, arcname) in enumerate(file_list, start=1):
                 self._archive.write(file_path, arcname=arcname)
@@ -183,6 +315,8 @@ class SevenZipArchiveWriter:
                     on_progress(arcname, done, total)
             return
 
+        if paths:
+            self._install_parallel_lzma2()
         total = len(paths)
         for done, raw_path in enumerate(paths, start=1):
             path = pathlib.Path(raw_path)
@@ -192,7 +326,11 @@ class SevenZipArchiveWriter:
                 on_progress(path.name, done, total)
 
     def close(self) -> None:
-        self._archive.close()
+        try:
+            self._archive.close()
+        finally:
+            if self._parallel is not None:
+                self._parallel.close()
         if self._volume_target is not None:
             self._volume_target.close()
             self.output_path, self.volume_count = volume_io.finalize_volumes(self._path)

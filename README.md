@@ -134,6 +134,11 @@ packnine compress folder -o output.7z --password "안전한암호"
 # 분할 압축: 볼륨 하나를 25MB로 제한 (결과: big.7z.001, big.7z.002 ... / 한 조각이면 big.7z)
 packnine compress big_folder -o big.7z --volume-size 25
 
+# 7z 압축 강도: 0=저장(COPY), 1=빠르게, 2~5=보통(기본), 6~9=최대
+# 7z는 여러 코어로 압축한다(기본: 물리 코어 수, 메모리가 부족하면 자동으로 줄임).
+# 스레드 수를 직접 정하려면 --threads (ZIP/TAR에서는 무시)
+packnine compress game_folder -o game.7z --volume-size 4000 --level 5 --threads 8
+
 # 해제
 packnine extract output.zip -d .\extracted
 

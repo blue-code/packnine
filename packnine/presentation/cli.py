@@ -119,6 +119,13 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="MB",
         help="분할 압축: 볼륨 하나의 최대 크기(MB). ZIP/7Z만 지원하며 결과는 출력경로.001, .002 ...",
     )
+    compress_parser.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        metavar="N",
+        help="7z 압축에 쓸 스레드 수(기본: 물리 코어 수, 남은 메모리가 부족하면 자동으로 줄임)",
+    )
 
     extract_parser = subparsers.add_parser("extract", help="아카이브를 해제한다")
     extract_parser.add_argument("archive", help="해제할 아카이브 경로")
@@ -249,6 +256,10 @@ def _cmd_compress(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"오류: --volume-size 값이 올바르지 않습니다 - {exc}", file=sys.stderr)
         return 1
+    if args.threads is not None and args.threads < 1:
+        # volume-size와 같은 이유로 SystemExit 대신 stderr 안내 + 종료 코드 1.
+        print(f"오류: --threads 값은 1 이상이어야 합니다 - {args.threads}", file=sys.stderr)
+        return 1
     manifest = service.compress(
         sources,
         destination,
@@ -256,6 +267,7 @@ def _cmd_compress(args: argparse.Namespace) -> int:
         compression_level=_compression_level_from_int(args.level),
         volume_size=volume_size,
         exclude_filter=ExcludeFilter.from_text(args.exclude),
+        threads=args.threads,
     )
     print(f"압축 완료: {len(manifest.entries)}개 항목, 출력 경로: {_describe_output(manifest)}")
     return 0

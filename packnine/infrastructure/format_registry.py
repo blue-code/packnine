@@ -104,6 +104,7 @@ def get_writer(
     compression_level: CompressionLevel = CompressionLevel.NORMAL,
     volume_size: VolumeSize | None = None,
     exclude_filter: ExcludeFilter | None = None,
+    threads: int | None = None,
 ):
     """확장자에 맞는 ArchiveWriter 어댑터 인스턴스를 반환한다.
 
@@ -112,6 +113,8 @@ def get_writer(
     실수 방지를 위한 안내용일 뿐 정상 사용 경로가 아니다).
     volume_size가 주어지면 zip/7z만 허용한다. 출력 경로 자체가 `.001`이면 `.001.001`이
     생기므로 거부한다(분할 여부는 volume_size로만 정한다).
+    threads는 7z의 병렬 LZMA2 스레드 수다. 병렬 압축이 없는 포맷(zip/tar)에서는 무시한다 -
+    "가능하면 이만큼" 쓰라는 힌트라 포맷에 따라 오류를 내면 호출부만 복잡해진다.
     """
     path = pathlib.Path(path)
     if volume_io.strip_volume_suffix(path) != path:
@@ -130,17 +133,15 @@ def get_writer(
             f"{ext} 포맷은 분할 압축을 지원하지 않습니다. ZIP 또는 7Z를 사용하세요."
         )
     writer_cls = _WRITER_CLASSES[ext]
+    kwargs: dict = {}
     if volume_size is not None:
-        return writer_cls(
-            path,
-            password=password,
-            compression_level=compression_level,
-            volume_size=volume_size,
-            exclude_filter=exclude_filter,
-        )
+        kwargs["volume_size"] = volume_size
+    if threads is not None and writer_cls is SevenZipArchiveWriter:
+        kwargs["threads"] = threads
     return writer_cls(
         path,
         password=password,
         compression_level=compression_level,
         exclude_filter=exclude_filter,
+        **kwargs,
     )

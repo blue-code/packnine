@@ -129,3 +129,38 @@ def test_progress_reports_completed_item_count(tmp_path):
 
     # 완료 보고는 1/3, 2/3, 3/3 세 번(순서는 완료 순이라 정렬해서 비교).
     assert sorted(seen) == [(1, 3), (2, 3), (3, 3)]
+
+
+def test_each_item_gets_a_share_of_the_cores(tmp_path, monkeypatch):
+    # 항목 N개를 동시에 돌리면서 항목마다 코어 수만큼 7z 스레드를 띄우면 N배로 과포화된다.
+    # 그래서 항목 하나에는 코어를 동시 항목 수로 나눈 만큼만 준다.
+    from packnine.application import compress_service as module
+
+    seen: list[int | None] = []
+    real_compress = CompressService.compress
+
+    def spy(self, *args, **kwargs):
+        seen.append(kwargs.get("threads"))
+        return real_compress(self, *args, **kwargs)
+
+    monkeypatch.setattr(module.os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(CompressService, "compress", spy)
+    sources = [_make_source(tmp_path, f"t{i}.txt") for i in range(4)]
+
+    CompressService().compress_each(sources, max_workers=4)
+
+    assert seen == [2, 2, 2, 2]
+
+
+def test_single_item_each_keeps_default_threads(tmp_path, monkeypatch):
+    seen: list[int | None] = []
+    real_compress = CompressService.compress
+
+    def spy(self, *args, **kwargs):
+        seen.append(kwargs.get("threads"))
+        return real_compress(self, *args, **kwargs)
+
+    monkeypatch.setattr(CompressService, "compress", spy)
+    CompressService().compress_each([_make_source(tmp_path, "one.txt")])
+
+    assert seen == [None]

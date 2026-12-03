@@ -56,12 +56,14 @@ class CompressService:
         volume_size: VolumeSize | None = None,
         exclude_filter: ExcludeFilter | None = None,
         on_progress: ProgressCallback | None = None,
+        threads: int | None = None,
     ) -> ArchiveManifest:
         """source_paths를 destination으로 압축하고 결과 목록을 돌려준다.
 
         volume_size를 주면 `destination.001`, `.002` … 볼륨으로 나눠 쓴다. 결과가 볼륨
         하나에 들어가면 `.001` 없이 destination 그대로 저장되므로, 실제 파일 경로는 반환된
         manifest.archive_path로 확인해야 한다.
+        threads는 7z 병렬 압축 스레드 수(None이면 코어·메모리에 맞춰 자동).
         """
         destination = pathlib.Path(destination)
 
@@ -85,6 +87,7 @@ class CompressService:
             compression_level=compression_level,
             volume_size=volume_size,
             exclude_filter=exclude_filter,
+            threads=threads,
         )
         writer.add_files(list(source_paths), on_progress=on_progress)
         writer.close()
@@ -142,6 +145,11 @@ class CompressService:
 
         total = len(sources)
         done_count = 0
+        workers = _resolve_worker_count(total, max_workers)
+        # 항목 여러 개를 동시에 돌리면서 항목마다 7z 스레드를 코어 수만큼 띄우면 코어가
+        # 동시 항목 수 배로 과포화되고 메모리도 그만큼 든다. 항목 하나에는 몫만 준다.
+        # 한 항목씩 돌 때는 None(어댑터 기본값)으로 둬 단일 압축과 똑같이 동작하게 한다.
+        item_threads = max(1, (os.cpu_count() or 1) // workers) if workers > 1 else None
         results: list[EachCompressResult | None] = [None] * total
 
         def run_one(index: int) -> None:
@@ -155,13 +163,13 @@ class CompressService:
                     destination,
                     password=password,
                     compression_level=compression_level,
+                    threads=item_threads,
                 )
             except Exception as exc:  # noqa: BLE001 - 항목 하나의 실패로 전체를 멈추지 않는다
                 results[index] = EachCompressResult(source, destination, error=exc)
             else:
                 results[index] = EachCompressResult(source, destination, manifest=manifest)
 
-        workers = _resolve_worker_count(total, max_workers)
         if workers == 1:
             for index in range(total):
                 run_one(index)

@@ -161,3 +161,22 @@ class TestVolumeArchives:
         assert isinstance(writer, expected_cls)
         writer.add_files([])
         writer.close()
+
+
+class TestWriterThreads:
+    def test_threads_reach_the_7z_writer(self, tmp_path: pathlib.Path):
+        src = tmp_path / "a.txt"
+        src.write_text("hello " * 100, encoding="utf-8")
+        writer = format_registry.get_writer(tmp_path / "out.7z", threads=2)
+        writer.add_files([src])
+        assert writer.threads == 2
+        writer.close()
+
+    @pytest.mark.parametrize("filename", ["out.zip", "out.tar.gz"])
+    def test_threads_are_ignored_by_formats_without_parallel_compression(
+        self, tmp_path: pathlib.Path, filename: str
+    ):
+        # 스레드 수는 "가능하면 이만큼" 힌트라, 병렬 압축이 없는 포맷에서 오류가 나면 안 된다.
+        writer = format_registry.get_writer(tmp_path / filename, threads=2)
+        writer.add_files([])
+        writer.close()

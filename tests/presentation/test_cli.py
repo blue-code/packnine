@@ -654,3 +654,49 @@ def test_compress_exclude_option_skips_patterns(tmp_path, capsys):
     listing = capsys.readouterr().out
     assert "keep.txt" in listing
     assert "HEAD" not in listing
+
+
+def test_compress_threads_option_reaches_service(tmp_path, monkeypatch, capsys):
+    from packnine.application.compress_service import CompressService
+
+    seen: dict = {}
+    real_compress = CompressService.compress
+
+    def spy(self, *args, **kwargs):
+        seen.update(kwargs)
+        return real_compress(self, *args, **kwargs)
+
+    monkeypatch.setattr(CompressService, "compress", spy)
+    src = _make_source_tree(tmp_path)
+
+    exit_code = main(["compress", str(src), "-o", str(tmp_path / "out.7z"), "--threads", "2"])
+
+    assert exit_code == 0
+    assert seen["threads"] == 2
+
+
+def test_compress_threads_default_is_automatic(tmp_path, monkeypatch, capsys):
+    from packnine.application.compress_service import CompressService
+
+    seen: dict = {}
+    real_compress = CompressService.compress
+
+    def spy(self, *args, **kwargs):
+        seen.update(kwargs)
+        return real_compress(self, *args, **kwargs)
+
+    monkeypatch.setattr(CompressService, "compress", spy)
+    src = _make_source_tree(tmp_path)
+
+    assert main(["compress", str(src), "-o", str(tmp_path / "out.7z")]) == 0
+    assert seen["threads"] is None
+
+
+def test_compress_threads_zero_is_rejected(tmp_path, capsys):
+    src = _make_source_tree(tmp_path)
+
+    exit_code = main(["compress", str(src), "-o", str(tmp_path / "out.7z"), "--threads", "0"])
+
+    assert exit_code == 1
+    assert "threads" in capsys.readouterr().err
+    assert list(tmp_path.glob("out.7z*")) == []
