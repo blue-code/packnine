@@ -536,6 +536,30 @@ def test_list_and_extract_accept_first_volume(tmp_path, capsys):
     assert (destination / "blob.bin").read_bytes() == src.read_bytes()
 
 
+@pytest.mark.parametrize("extension", ["7z", "zip"])
+def test_split_archive_with_brackets_in_name_compresses_lists_and_extracts(
+    tmp_path, capsys, extension
+):
+    # 실사용에서 난 그대로의 이름. 조각 18개는 멀쩡히 만들어 놓고 compress가
+    # "생성된 볼륨 파일이 없습니다"로 실패했고, 그 .001은 list/extract도 실패했다.
+    src = _make_incompressible_source(tmp_path)
+    stem = "Alan Wake 2 - Deluxe Edition [EGS-Rip] by Ksenia"
+    archive_path = tmp_path / f"{stem}.{extension}"
+
+    assert main(["compress", str(src), "-o", str(archive_path), "--volume-size", "1"]) == 0
+    first_volume = tmp_path / f"{stem}.{extension}.001"
+    assert first_volume.exists()
+    assert (tmp_path / f"{stem}.{extension}.003").exists()
+    capsys.readouterr()
+
+    assert main(["list", str(first_volume)]) == 0
+    assert "blob.bin" in capsys.readouterr().out
+
+    destination = tmp_path / "extracted"
+    assert main(["extract", str(first_volume), "-d", str(destination)]) == 0
+    assert (destination / "blob.bin").read_bytes() == src.read_bytes()
+
+
 def test_compress_volume_size_zero_is_rejected(tmp_path, capsys):
     # SystemExit로 끝내면 콘솔 없는 실행에서 main()이 모달 메시지 박스를 띄우므로,
     # 다른 입력 오류와 같이 종료 코드 1 + stderr 안내로 처리해야 한다.

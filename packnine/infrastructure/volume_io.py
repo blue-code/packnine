@@ -10,9 +10,16 @@ multivolumefile 기본값은 4자리(.0001)라 반드시 ext_digits=3을 지정�
 zip 볼륨은 WinZip 스팬(.z01)이 아니라 7-Zip 방식의 단순 바이트 분할(.zip.001)이다.
 스팬 방식은 zip 헤더의 디스크 번호를 직접 써야 해서 "자체 바이너리 파서 금지"
 원칙(SECURITY.md)과 충돌하므로 채택하지 않았다.
+
+볼륨을 찾을 때 파일 이름을 glob 패턴에 넣지 않는다. `... [EGS-Rip] ...`처럼 대괄호가 든
+이름은 문자 집합으로 읽혀 자기 볼륨을 못 찾는다(0.14.0까지의 버그). 그래서 디렉터리를
+나열하고 이름을 문자열로 비교하며, multivolumefile의 읽기 쪽 탐색(`이름.*` glob)도
+여기서 찾은 목록으로 갈아 끼운다. 쓰기 쪽은 with_name/with_suffix로 이름을 만들 뿐
+glob을 쓰지 않는다(append 모드만 쓰는데 PackNine은 append를 쓰지 않는다).
 """
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 
@@ -39,10 +46,41 @@ def strip_volume_suffix(path: pathlib.Path) -> pathlib.Path:
 
 
 def list_volumes(base_path: pathlib.Path) -> list[pathlib.Path]:
-    """base_path(`이름.zip`)에 딸린 볼륨 파일들을 번호순으로 돌려준다."""
+    """base_path(`이름.zip`)에 딸린 볼륨 파일들을 번호순으로 돌려준다.
+
+    번호는 3자리 이상을 받는다. multivolumefile은 999 다음을 .1000으로 쓰므로 3자리로만
+    찾으면 1000번째 조각부터 빠지고, 문자열 정렬이면 .1000이 .101 앞에 온다.
+    이름 비교는 normcase로 해서 Windows에서는 예전 glob처럼 대소문자를 가리지 않는다.
+    """
     base_path = pathlib.Path(base_path)
-    pattern = base_path.name + "." + "[0-9]" * _EXT_DIGITS
-    return sorted(base_path.parent.glob(pattern))
+    directory = base_path.parent
+    if not directory.is_dir():
+        return []
+    prefix = os.path.normcase(base_path.name) + "."
+    numbered: list[tuple[int, pathlib.Path]] = []
+    for entry in os.scandir(directory):
+        name = os.path.normcase(entry.name)
+        if not name.startswith(prefix):
+            continue
+        number = name[len(prefix):]
+        if len(number) >= _EXT_DIGITS and number.isascii() and number.isdigit():
+            if entry.is_file():
+                numbered.append((int(number), directory / entry.name))
+    numbered.sort(key=lambda item: item[0])
+    return [path for _, path in numbered]
+
+
+class _KnownVolumes(multivolumefile.MultiVolume):
+    """볼륨 탐색만 list_volumes로 바꾼 MultiVolume.
+
+    원본 `_glob_files`는 `이름.*`를 glob해서 대괄호 이름이면 아무것도 못 찾고(첫 read가
+    IndexError), 찾더라도 `이름.7z.txt` 같은 옆 파일까지 볼륨으로 이어 붙인다.
+    비공개 메서드를 덮어쓰는 것이라 multivolumefile을 올릴 때 이 이름이 살아 있는지
+    확인해야 한다(test_volume_io의 메타문자 왕복 테스트가 깨지면 여기부터 본다).
+    """
+
+    def _glob_files(self, basename):
+        return list_volumes(pathlib.Path(basename))
 
 
 def open_volume_target(base_path: pathlib.Path, volume_size: VolumeSize):
@@ -63,7 +101,7 @@ def open_volume_target(base_path: pathlib.Path, volume_size: VolumeSize):
 def open_volume_source(first_volume_path: pathlib.Path):
     """읽기용 볼륨 묶음을 연다. `.001` 경로를 받아 나머지 볼륨은 이름 규칙으로 찾는다."""
     base_path = strip_volume_suffix(pathlib.Path(first_volume_path))
-    return multivolumefile.MultiVolume(base_path, mode="rb", ext_digits=_EXT_DIGITS)
+    return _KnownVolumes(base_path, mode="rb", ext_digits=_EXT_DIGITS)
 
 
 def finalize_volumes(base_path: pathlib.Path) -> tuple[pathlib.Path, int]:

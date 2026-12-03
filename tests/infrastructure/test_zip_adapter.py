@@ -478,3 +478,36 @@ class TestZipVolumes:
 
         with pytest.raises(CorruptedArchiveError):
             ZipArchiveReader(writer.output_path)
+
+
+@pytest.mark.parametrize(
+    "stem",
+    ["Alan Wake 2 - Deluxe Edition [EGS-Rip] by Ksenia", "[a-z] {1,2} [!x]"],
+    ids=["brackets", "glob-meta"],
+)
+def test_split_archive_named_with_glob_metacharacters_round_trips(
+    tmp_path: pathlib.Path, stem: str
+):
+    # 대괄호 이름의 분할 압축이 "생성된 볼륨 파일이 없습니다"로 실패하고, 만들어진 .001도
+    # 목록 보기·해제가 IndexError로 실패하던 회귀(0.14.0까지).
+    from packnine.domain.value_objects import VolumeSize
+
+    src = tmp_path / "blob"
+    src.mkdir()
+    (src / "data.bin").write_bytes(os.urandom(300_000))
+    archive_path = tmp_path / f"{stem}.zip"
+
+    writer = ZipArchiveWriter(archive_path, volume_size=VolumeSize(bytes=100_000))
+    writer.add_files([src])
+    writer.close()
+
+    assert writer.output_path == archive_path.with_name(f"{stem}.zip.001")
+    assert writer.volume_count >= 3
+
+    reader = ZipArchiveReader(writer.output_path)
+    names = {e.name.replace("\\", "/") for e in reader.list_entries()}
+    assert "blob/data.bin" in names
+    dest = tmp_path / "extracted"
+    reader.extract_all(dest)
+    reader.close()
+    assert_tree_equal(src, dest / "blob")
